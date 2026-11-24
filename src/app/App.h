@@ -65,6 +65,7 @@ public:
     void drawTrackerOptions();
     void drawPreferencesPanel();
     void drawDebugPanel();
+    void drawCheatsPanel();
 
     void connect();
     void disconnect();
@@ -101,6 +102,8 @@ protected:
     bool showDebugTab = false;
     bool showMusicManagerTab = false;
     bool selectMusicManagerTab = false;
+    bool showCheatsTab = false;
+    bool selectCheatsTab = false;
     bool showPreferencesTab = false;
     bool selectPreferencesTab = false;
     bool openAboutPopup = false;

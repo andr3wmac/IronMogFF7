@@ -9,7 +9,10 @@
 #include "LiveModFF7Core/utilities/Utilities.h"
 #include "mods/Mod.h"
 
+#include <algorithm>
 #include <map>
+#include <unordered_map>
+#include <vector>
 
 static const char* emulators[]{ "DuckStation", "BizHawk", "Custom" };
 static const char* attemptsDisplayModes[]{ "Automatic", "Attempts", "Game Overs", "Disabled"};
@@ -52,6 +55,18 @@ void App::draw()
                 if (ImGui::BeginTabItem("Music Manager", &showMusicManagerTab, flags))
                 {
                     musicManager.draw(connectionState == ConnectionState::Connected ? game : nullptr);
+                    ImGui::EndTabItem();
+                }
+            }
+            if (showCheatsTab)
+            {
+                // Bring the tab to the front when it's opened from the Tools menu.
+                ImGuiTabItemFlags flags = selectCheatsTab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+                selectCheatsTab = false;
+
+                if (ImGui::BeginTabItem("Cheats", &showCheatsTab, flags))
+                {
+                    drawCheatsPanel();
                     ImGui::EndTabItem();
                 }
             }
@@ -122,6 +137,10 @@ void App::drawMenuBar()
         if (ImGui::MenuItem("Music Manager", nullptr, &showMusicManagerTab) && showMusicManagerTab)
         {
             selectMusicManagerTab = true;
+        }
+        if (ImGui::MenuItem("Cheats", nullptr, &showCheatsTab) && showCheatsTab)
+        {
+            selectCheatsTab = true;
         }
         ImGui::MenuItem("Debug Panel", "Ctrl+D", &showDebugTab);
         ImGui::EndMenu();
@@ -915,113 +934,6 @@ void App::drawDebugPanel()
         ImGui::Unindent(25.0f);
     }
 
-    if (ImGui::CollapsingHeader("Cheats"))
-    {
-        ImGui::Indent(25.0f);
-
-        if (ImGui::Button("Disable Encounters"))
-        {
-            game->write<uint8_t>(0x9AC2F, 0xFF);
-        }
-
-        if (ImGui::Button("Add 10000 Gil"))
-        {
-            uint32_t gil = game->read<uint32_t>(GameOffsets::Gil);
-            game->write<uint32_t>(GameOffsets::Gil, gil + 10000);
-        }
-
-        if (ImGui::Button("Recover Party"))
-        {
-            std::array<uint8_t, 3> partyIDs = game->getPartyIDs();
-            for (int i = 0; i < 3; ++i)
-            {
-                uint8_t id = partyIDs[i];
-                if (id == 0xFF)
-                {
-                    continue;
-                }
-
-                uintptr_t characterOffset = getCharacterDataOffset(id);
-                uint16_t maxHP = game->read<uint16_t>(characterOffset + CharacterDataOffsets::MaxHP);
-                game->write<uint16_t>(characterOffset + CharacterDataOffsets::CurrentHP, maxHP);
-            }
-        }
-
-        // Add item to inventory
-        static char debugAddItem[5] = "";
-        ImGui::InputText("##debugAddItem", debugAddItem, 5);
-        ImGui::SameLine();
-        if (ImGui::Button("Add Item"))
-        {
-            uint16_t addItemID = atoi(debugAddItem);
-            bool foundExistingItem = false;
-
-            for (uint16_t i = 0; i < 320; ++i)
-            {
-                uint16_t itemData = game->read<uint16_t>(GameOffsets::Inventory + (i * 2));
-                uint8_t itemQuantity = (itemData >> 9);
-                uint16_t itemID = (itemData & 0x01FF);
-
-                if (itemID == addItemID)
-                {
-                    itemQuantity++;
-                    if (itemQuantity > 99)
-                    {
-                        itemQuantity = 99;
-                    }
-
-                    uint16_t newItemData = (static_cast<uint16_t>(itemQuantity) << 9) | (itemID & 0x01FF);
-                    game->write<uint16_t>(GameOffsets::Inventory + (i * 2), newItemData);
-
-                    LOG("Cheats: increased inventory item %d to %d", itemID, itemQuantity);
-                    foundExistingItem = true;
-                    break;
-                }
-            }
-
-            if (!foundExistingItem)
-            {
-                for (int i = 0; i < 320; ++i)
-                {
-                    uint16_t itemData = game->read<uint16_t>(GameOffsets::Inventory + (i * 2));
-                    if (itemData != 0xFFFF)
-                    {
-                        continue;
-                    }
-
-                    uint8_t itemQuantity = 1;
-                    uint16_t newItemData = (static_cast<uint16_t>(itemQuantity) << 9) | (addItemID & 0x01FF);
-                    game->write<uint16_t>(GameOffsets::Inventory + (i * 2), newItemData);
-                    LOG("Cheats: added item %d to inventory", addItemID);
-                    break;
-                }
-            }
-        }
-
-        // Add materia to inventory
-        static char debugAddMateria[5] = "";
-        ImGui::InputText("##debugAddMateria", debugAddMateria, 5);
-        ImGui::SameLine();
-        if (ImGui::Button("Add Materia"))
-        {
-            uint32_t addMateriaID = atoi(debugAddMateria);
-            for (int i = 0; i < 200; ++i)
-            {
-                uint32_t materiaData = game->read<uint32_t>(GameOffsets::MateriaInventory + (i * 4));
-                if (materiaData != UINT32_MAX)
-                {
-                    continue;
-                }
-
-                game->write<uint32_t>(GameOffsets::MateriaInventory + (i * 4), addMateriaID);
-                LOG("Cheats: added materia %d to inventory", addMateriaID);
-                break;
-            }
-        }
-
-        ImGui::Unindent(25.0f);
-    }
-
     if (ImGui::CollapsingHeader("Field Models"))
     {
         ImGui::Indent(25.0f);
@@ -1055,5 +967,297 @@ void App::drawDebugPanel()
             mod->onDebugGUI();
             ImGui::Unindent(25.0f);
         }
+    }
+}
+
+// One selectable entry in a searchable combo. Entries sharing a group are shown under a heading, so
+// entries with the same group must be contiguous. group must point to a string with static lifetime.
+struct SearchEntry
+{
+    int id = -1;
+    std::string label;
+    const char* group = nullptr;
+};
+
+// A combo box whose dropdown starts with a search box that filters the entries as you type.
+// Enter picks the first match, Down arrow moves into the list. Returns true when the selection changes.
+static bool drawSearchableCombo(const char* label, int& selectedID, const std::vector<SearchEntry>& entries, const char* placeholder)
+{
+    // Filter text is kept per combo; it's cleared each time the dropdown opens.
+    static std::unordered_map<ImGuiID, ImGuiTextFilter> filters;
+    ImGuiTextFilter& filter = filters[ImGui::GetID(label)];
+
+    const char* preview = placeholder;
+    for (const SearchEntry& entry : entries)
+    {
+        if (entry.id == selectedID)
+        {
+            preview = entry.label.c_str();
+            break;
+        }
+    }
+
+    if (!ImGui::BeginCombo(label, preview, ImGuiComboFlags_HeightLarge))
+    {
+        return false;
+    }
+
+    const bool appearing = ImGui::IsWindowAppearing();
+    if (appearing)
+    {
+        filter.Clear();
+        ImGui::SetKeyboardFocusHere();
+    }
+
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputTextWithHint("##Filter", "Type to search...", filter.InputBuf, IM_ARRAYSIZE(filter.InputBuf)))
+    {
+        filter.Build();
+    }
+    const bool pickFirstMatch = ImGui::IsItemDeactivated() && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter));
+
+    bool changed = false;
+
+    // The list scrolls in its own child so the search box stays pinned at the top.
+    // NavFlattened lets the arrow keys move from the search box straight into the list.
+    ImGui::BeginChild("##Entries", ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() * 16.0f), ImGuiChildFlags_NavFlattened);
+    {
+        const char* currentGroup = nullptr;
+        bool anyMatches = false;
+
+        for (const SearchEntry& entry : entries)
+        {
+            if (!filter.PassFilter(entry.label.c_str()))
+            {
+                continue;
+            }
+            anyMatches = true;
+
+            if (pickFirstMatch)
+            {
+                selectedID = entry.id;
+                changed = true;
+                ImGui::CloseCurrentPopup();
+                break;
+            }
+
+            if (entry.group != nullptr && entry.group != currentGroup)
+            {
+                ImGui::SeparatorText(entry.group);
+                currentGroup = entry.group;
+            }
+
+            const bool isSelected = entry.id == selectedID;
+            ImGui::PushID(entry.id);
+            if (ImGui::Selectable(entry.label.c_str(), isSelected))
+            {
+                selectedID = entry.id;
+                changed = true;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopID();
+
+            // Scroll the current selection into view when the dropdown opens.
+            if (isSelected && appearing)
+            {
+                ImGui::SetScrollHereY();
+            }
+        }
+
+        if (!anyMatches)
+        {
+            ImGui::TextDisabled("No matches");
+        }
+    }
+    ImGui::EndChild();
+
+    ImGui::EndCombo();
+    return changed;
+}
+
+/*
+  Item ID Conversion:
+    0   + X = Items
+    128 + X = Weapons
+    256 + X = Armor
+    288 + X = Accessories
+*/
+static const char* getItemGroupName(uint16_t itemID)
+{
+    if (itemID < 128) return "Items";
+    if (itemID < 256) return "Weapons";
+    if (itemID < 288) return "Armor";
+    return "Accessories";
+}
+
+// Builds a search list from a GameData id -> Item map, sorted by id and skipping unnamed (unused) ids.
+// The id is part of the label so it can be searched for as well.
+static std::vector<SearchEntry> buildSearchEntries(const std::unordered_map<uint16_t, Item>& source, const char* (*getGroup)(uint16_t))
+{
+    std::vector<SearchEntry> entries;
+    entries.reserve(source.size());
+    for (const auto& [id, item] : source)
+    {
+        if (item.name.empty())
+        {
+            continue;
+        }
+        entries.push_back({ id, item.name + "  #" + std::to_string(id), getGroup ? getGroup(id) : nullptr });
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const SearchEntry& a, const SearchEntry& b) { return a.id < b.id; });
+    return entries;
+}
+
+static std::vector<SearchEntry> buildItemEntries()
+{
+    return buildSearchEntries(GameData::items, getItemGroupName);
+}
+
+static std::vector<SearchEntry> buildMateriaEntries()
+{
+    return buildSearchEntries(GameData::materia, nullptr);
+}
+
+// Adds quantity of an item, stacking onto an existing slot if there is one. Stacks are capped at 99.
+static void addItemToInventory(GameManager* game, uint16_t addItemID, int quantity)
+{
+    for (int i = 0; i < 320; ++i)
+    {
+        uint16_t itemData = game->read<uint16_t>(GameOffsets::Inventory + (i * 2));
+        uint16_t itemID = (itemData & 0x01FF);
+        if (itemData == 0xFFFF || itemID != addItemID)
+        {
+            continue;
+        }
+
+        int itemQuantity = std::min((itemData >> 9) + quantity, 99);
+        uint16_t newItemData = (static_cast<uint16_t>(itemQuantity) << 9) | (itemID & 0x01FF);
+        game->write<uint16_t>(GameOffsets::Inventory + (i * 2), newItemData);
+        LOG("Cheats: increased inventory item %d to %d", itemID, itemQuantity);
+        return;
+    }
+
+    for (int i = 0; i < 320; ++i)
+    {
+        uint16_t itemData = game->read<uint16_t>(GameOffsets::Inventory + (i * 2));
+        if (itemData != 0xFFFF)
+        {
+            continue;
+        }
+
+        int itemQuantity = std::min(quantity, 99);
+        uint16_t newItemData = (static_cast<uint16_t>(itemQuantity) << 9) | (addItemID & 0x01FF);
+        game->write<uint16_t>(GameOffsets::Inventory + (i * 2), newItemData);
+        LOG("Cheats: added %d of item %d to inventory", itemQuantity, addItemID);
+        return;
+    }
+
+    LOG("Cheats: inventory is full, could not add item %d", addItemID);
+}
+
+// Adds a materia with 0 AP to the first empty materia slot.
+static void addMateriaToInventory(GameManager* game, uint8_t addMateriaID)
+{
+    for (int i = 0; i < 200; ++i)
+    {
+        uint32_t materiaData = game->read<uint32_t>(GameOffsets::MateriaInventory + (i * 4));
+        if (materiaData != UINT32_MAX)
+        {
+            continue;
+        }
+
+        game->write<uint32_t>(GameOffsets::MateriaInventory + (i * 4), addMateriaID);
+        LOG("Cheats: added materia %d to inventory", addMateriaID);
+        return;
+    }
+
+    LOG("Cheats: materia inventory is full, could not add materia %d", addMateriaID);
+}
+
+void App::drawCheatsPanel()
+{
+    if (connectionState != ConnectionState::Connected || game == nullptr || game->getState() != GameManager::GameState::InGame)
+    {
+        ImGui::TextDisabled("Cheats are available once connected and in game.");
+        return;
+    }
+
+    if (ImGui::Button("Disable Encounters"))
+    {
+        game->write<uint8_t>(0x9AC2F, 0xFF);
+    }
+
+    if (ImGui::Button("Recover Party"))
+    {
+        std::array<uint8_t, 3> partyIDs = game->getPartyIDs();
+        for (int i = 0; i < 3; ++i)
+        {
+            uint8_t id = partyIDs[i];
+            if (id == 0xFF)
+            {
+                continue;
+            }
+
+            uintptr_t characterOffset = getCharacterDataOffset(id);
+            uint16_t maxHP = game->read<uint16_t>(characterOffset + CharacterDataOffsets::MaxHP);
+            game->write<uint16_t>(characterOffset + CharacterDataOffsets::CurrentHP, maxHP);
+        }
+    }
+
+    ImGui::SeparatorText("Inventory");
+
+    // Rebuilt every frame: a few hundred short strings is cheap, and it always reflects the loaded game data.
+    std::vector<SearchEntry> itemEntries = buildItemEntries();
+    std::vector<SearchEntry> materiaEntries = buildMateriaEntries();
+
+    const float comboWidth = DPI(260.0f);
+    const float quantityWidth = DPI(90.0f);
+    const float buttonWidth = DPI(110.0f);
+
+    static int addItemID = -1;
+    static int addItemQuantity = 1;
+    ImGui::SetNextItemWidth(comboWidth);
+    drawSearchableCombo("##AddItem", addItemID, itemEntries, "Select item...");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(quantityWidth);
+    if (ImGui::InputInt("##AddItemQuantity", &addItemQuantity))
+    {
+        addItemQuantity = std::clamp(addItemQuantity, 1, 99);
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(addItemID < 0);
+    if (ImGui::Button("Add Item", ImVec2(buttonWidth, 0.0f)))
+    {
+        addItemToInventory(game, (uint16_t)addItemID, addItemQuantity);
+    }
+    ImGui::EndDisabled();
+
+    static int addMateriaID = -1;
+    ImGui::SetNextItemWidth(comboWidth);
+    drawSearchableCombo("##AddMateria", addMateriaID, materiaEntries, "Select materia...");
+    ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f + quantityWidth);
+    ImGui::BeginDisabled(addMateriaID < 0);
+    if (ImGui::Button("Add Materia", ImVec2(buttonWidth, 0.0f)))
+    {
+        addMateriaToInventory(game, (uint8_t)addMateriaID);
+    }
+    ImGui::EndDisabled();
+
+    // Gil caps at 999,999,999 in game, so both the amount and the resulting total are clamped to that.
+    const int maxGil = 999999999;
+    static int addGilAmount = 10000;
+    ImGui::SetNextItemWidth(comboWidth);
+    if (ImGui::InputInt("##AddGilAmount", &addGilAmount, 1000, 10000))
+    {
+        addGilAmount = std::clamp(addGilAmount, 1, maxGil);
+    }
+    ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f + quantityWidth);
+    if (ImGui::Button("Add Gil", ImVec2(buttonWidth, 0.0f)))
+    {
+        uint32_t gil = game->read<uint32_t>(GameOffsets::Gil);
+        uint32_t newGil = (uint32_t)std::min<uint64_t>((uint64_t)gil + addGilAmount, maxGil);
+        game->write<uint32_t>(GameOffsets::Gil, newGil);
+        LOG("Cheats: added %d gil (%u -> %u)", addGilAmount, gil, newGil);
     }
 }
