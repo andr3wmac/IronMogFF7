@@ -1,6 +1,7 @@
 #pragma once
 
 #include "LiveModFF7Core/game/GameData.h"
+#include "LiveModFF7Core/game/modules/WorldModelManager.h"
 #include <cstdint>
 
 class GameManager;
@@ -11,6 +12,8 @@ public:
     void setup(GameManager* game);
     void onModuleChanged(uint8_t newGameModule);
     void onUpdate(bool justConnected);
+
+    WorldModelManager models;
 
 private:
     bool isWorldDataLoaded(bool justConnected = false, bool ignoreEncounterTable = false);

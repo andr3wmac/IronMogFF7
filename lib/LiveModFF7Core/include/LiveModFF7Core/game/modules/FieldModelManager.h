@@ -2,6 +2,7 @@
 #include "LiveModFF7Core/game/GameData.h"
 #include <array>
 #include <cstdint>
+#include <vector>
 
 class GameManager;
 
@@ -15,6 +16,19 @@ class GameManager;
 //
 // Independently of swaps, triggers GameManager::onFieldModelsReady once each field load has
 // initialized its models (after any swaps are in place).
+//
+// While a swapped body is loading it is also copied out of RAM, so other systems (the world map
+// leader) can build that character's model from the player's own game rather than shipped data.
+
+// A global model's BCX as the field loader read it, before initialization scales and lights it.
+struct FieldModelBody
+{
+    std::vector<uint8_t> geometry; // The retained part of the file: geometry and animation data.
+    std::vector<uint8_t> metadata; // Skeleton, part descriptors and the three base animation descriptors, with the file's pointers.
+
+    bool empty() const { return geometry.empty(); }
+};
+
 class FieldModelManager
 {
 public:
@@ -25,6 +39,12 @@ public:
     void setSwap(uint8_t globalID, uint8_t replacementGlobalID);
     void clearSwaps();
     bool hasSwaps() const;
+
+    // The body of a global model (1-9) captured from a field load this session, or null.
+    const FieldModelBody* getCapturedBody(uint8_t globalID) const
+    {
+        return globalID >= 1 && globalID <= 9 && !bodies[globalID - 1].empty() ? &bodies[globalID - 1] : nullptr;
+    }
 
     // Playtest telemetry.
     uint16_t getFieldID() const { return fieldID; }
@@ -57,6 +77,8 @@ private:
     void prepareLightingReserve();
     void finishFieldLoad();
     bool installIdleFallback();
+    void captureBodies();
+    void reportCaptures();
     void releaseField();
     void finishField(const char* status, bool failed);
     bool isSwapped(uint8_t globalID) const { return globalID >= 1 && globalID <= 9 && swaps[globalID - 1] != 0; }
@@ -75,6 +97,11 @@ private:
     bool archiveInstalled = false;
     FieldModelLighting lighting;        // Generated BSX layout of the field being loaded.
     uint32_t extraLightingBytes = 0;
+
+    std::array<FieldModelBody, 9> bodies;     // By global model ID - 1.
+    uint16_t captureWanted = 0;               // Replacement global IDs (bit ID - 1) loading on this field.
+    uint16_t captureDone = 0;                 // Those captured during this load.
+    std::array<const char*, 9> captureMiss{}; // Why the last attempt for each failed.
 
     const char* status = "No field model swaps.";
     uint32_t matches = 0, failures = 0, aliasedClips = 0;

@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <array>
+#include <string>
+#include <vector>
 
 static constexpr uint32_t RamMask = 0x1FFFFF;
 static constexpr uint32_t BsxStagingStart = 0x80000000 | FieldModelOffsets::BsxStaging;
@@ -15,21 +17,30 @@ struct GlobalModel
 {
     uint64_t archive; // Native disc LBA/length of the BCX.
     uint8_t bones, parts;
+    uint32_t geometryHash; // FNV-1a of the retained part of the BCX (GlobalModelFootprint::retainedBytes).
+    uint32_t metadataHash; // FNV-1a of its skeleton, part descriptors and three animation descriptors.
 };
 
 // By global model ID - 1: Cloud, Aerith, Barret, Tifa, Red XIII, Cid, Yuffie, Cait Sith, Vincent.
 // A global model's face ID is its global model ID - 1.
 static constexpr std::array<GlobalModel, 9> GlobalModels = {{
-    {UINT64_C(0x00001BA00001EF79), 22, 15},
-    {UINT64_C(0x00001B8B0001EF7D), 24, 16},
-    {UINT64_C(0x00001F250001EF81), 22, 15},
-    {UINT64_C(0x000020330001EF85), 25, 17},
-    {UINT64_C(0x000021370001EF8A), 30, 22},
-    {UINT64_C(0x00001CCC0001EF8F), 22, 15},
-    {UINT64_C(0x00001DBB0001EF93), 25, 16},
-    {UINT64_C(0x00001CC60001EF97), 29, 16},
-    {UINT64_C(0x00001B8A0001EF9B), 26, 17},
+    {UINT64_C(0x00001BA00001EF79), 22, 15, 0x5882ABF1, 0x481C8F19},
+    {UINT64_C(0x00001B8B0001EF7D), 24, 16, 0x952C802E, 0x87BE89D5},
+    {UINT64_C(0x00001F250001EF81), 22, 15, 0x01AC5419, 0x8867BB2D},
+    {UINT64_C(0x000020330001EF85), 25, 17, 0x4538BF93, 0xC1463943},
+    {UINT64_C(0x000021370001EF8A), 30, 22, 0x819B6FD8, 0x05A55EDB},
+    {UINT64_C(0x00001CCC0001EF8F), 22, 15, 0xFF946175, 0xA9648117},
+    {UINT64_C(0x00001DBB0001EF93), 25, 16, 0xF6E2F791, 0xDC4DA4C3},
+    {UINT64_C(0x00001CC60001EF97), 29, 16, 0xE10AF8DB, 0xF3D5A986},
+    {UINT64_C(0x00001B8A0001EF9B), 26, 17, 0x5C990A67, 0xF9E97E92},
 }};
+
+static const char* GlobalModelNames[] = {"Cloud", "Aerith", "Barret", "Tifa", "Red XIII", "Cid", "Yuffie", "Cait Sith", "Vincent"};
+
+// In a BCX the first part's data follows the file's two header words, and every pointer is an offset
+// from this base. The loader relocates them by the address it read the file to.
+static constexpr uint32_t BcxPointerBase = 0x80000000;
+static constexpr uint32_t BcxFirstPartData = 8;
 
 // The archive entry after the nine models is FIELD.TDB (every character's eyes and mouths), which a
 // swap never changes, so it identifies the resident table.
@@ -66,16 +77,6 @@ struct RuntimeModelTable
     uint8_t count = 0;
     std::array<FieldRuntimeModel, 64> models;
 };
-
-uint32_t fnv1a(const uint8_t* data, uint32_t size)
-{
-    uint32_t hash = 2166136261u;
-    for (uint32_t i = 0; i < size; ++i)
-    {
-        hash = (hash ^ data[i]) * 16777619u;
-    }
-    return hash;
-}
 
 // The DAT model section the field loader is working from.
 bool readDat(GameManager* game, FieldDatSection& dat)
@@ -140,7 +141,7 @@ bool stagedBsxMatches(GameManager* game, const FieldModelLighting& layout)
     std::array<uint8_t, 16 + 64 * 48> directory;
     return layout.modelCount <= 64 && bsxHeaderAt(game, FieldModelOffsets::BsxStaging, layout) &&
            game->read(FieldModelOffsets::BsxStaging + layout.modelHeaderOffset, size, directory.data()) &&
-           fnv1a(directory.data(), size) == layout.directoryHash;
+           Utilities::fnv1a(directory.data(), size) == layout.directoryHash;
 }
 
 // Native BSX initialization has copied the destination's BSX to its retained location.
@@ -180,6 +181,7 @@ void FieldModelManager::setSwap(uint8_t globalID, uint8_t replacementGlobalID)
     {
         return;
     }
+
     uint8_t value = replacementGlobalID == globalID ? 0 : replacementGlobalID;
     if (swaps[globalID - 1] == value)
     {
@@ -191,6 +193,7 @@ void FieldModelManager::setSwap(uint8_t globalID, uint8_t replacementGlobalID)
     {
         finishField("The model swaps changed during a field load.", false);
     }
+
     releaseField();
     swaps[globalID - 1] = value;
     status = hasSwaps() ? "Waiting for a field load." : "No field model swaps.";
@@ -350,6 +353,9 @@ void FieldModelManager::beginField(uint16_t newFieldID)
     fieldObserved = true;
     fieldID = newFieldID;
     aliasedClips = 0;
+    captureWanted = 0;
+    captureDone = 0;
+    captureMiss.fill(nullptr);
 
     lighting = GameData::getField(fieldID).modelLighting;
     if (lighting.bsxBytes == 0 || footprint(1).drawBytes == 0)
@@ -392,6 +398,12 @@ void FieldModelManager::updateField()
         resizeAllocation();
     }
 
+    // Before the last step, which can end the attempt.
+    if (archiveInstalled)
+    {
+        captureBodies();
+    }
+
     if (phase == Phase::AwaitBsx)
     {
         prepareLightingReserve();
@@ -415,8 +427,7 @@ void FieldModelManager::resizeAllocation()
     // With the records laid out back to back, this state only exists for a fresh allocation.
     RuntimeModelTable models;
     uint32_t end = readRuntimeModels(game, models) ? allocatorLayoutEnd(models) : 0;
-    if (end == 0 || game->read<uint32_t>(FieldModelOffsets::FreePointer) != end ||
-        game->read<uint32_t>(FieldModelOffsets::RetainedBsx) != end)
+    if (end == 0 || game->read<uint32_t>(FieldModelOffsets::FreePointer) != end || game->read<uint32_t>(FieldModelOffsets::RetainedBsx) != end)
     {
         return;
     }
@@ -485,6 +496,7 @@ void FieldModelManager::resizeAllocation()
         model.partsOffset = body.bones * 4;
         model.animationsOffset = body.bones * 4 + body.parts * 32;
         swappedLoaded = true;
+        captureWanted |= uint16_t(1 << (replacement - 1));
     }
 
     if (!swappedLoaded)
@@ -644,6 +656,137 @@ bool FieldModelManager::installIdleFallback()
     return true;
 }
 
+// The loader reads each BCX to the free pointer, relocates its pointers, copies its metadata into the
+// runtime record and keeps the rest (geometry and animation data) where it landed. That retained part
+// stays exactly as on disc through the remaining BCX reads and the face texture read, until
+// initialization scales its vertices and lights its colours in place, which cannot be undone. So copy
+// each swapped body out while it still hashes as the file, with the metadata's pointers put back.
+void FieldModelManager::captureBodies()
+{
+    if (captureWanted == captureDone)
+    {
+        return;
+    }
+
+    RuntimeModelTable models;
+    if (!readRuntimeModels(game, models))
+    {
+        return;
+    }
+
+    for (uint8_t i = 0; i < models.count; ++i)
+    {
+        const FieldRuntimeModel& model = models.models[i];
+        if (!isSwapped(model.globalID))
+        {
+            continue;
+        }
+
+        uint8_t id = replacementFor(model.globalID);
+        uint16_t bit = uint16_t(1 << (id - 1));
+        const GlobalModel& body = globalModel(id);
+        if ((captureDone & bit) || model.bones != body.bones || model.parts != body.parts)
+        {
+            continue;
+        }
+
+        // Skeleton, parts and the three base clips, as laid out in the file.
+        uint32_t partsBytes = model.parts * 32;
+        uint32_t metadataSize = model.bones * 4 + partsBytes + 3 * 16;
+        std::vector<uint8_t> metadata(metadataSize);
+        if (model.partsOffset != model.bones * 4 || model.animationsOffset != model.bones * 4 + partsBytes ||
+            !Utilities::isRAMPointer(model.skeleton, metadataSize) || !game->read(model.skeleton & RamMask, metadataSize, metadata.data()))
+        {
+            captureMiss[id - 1] = "its record could not be read";
+            continue;
+        }
+
+        FieldPartDescriptor* parts = (FieldPartDescriptor*)(metadata.data() + model.partsOffset);
+        FieldAnimationDescriptor* clips = (FieldAnimationDescriptor*)(metadata.data() + model.animationsOffset);
+
+        uint32_t retained = footprint(id).retainedBytes;
+        uint32_t base = parts[0].data - BcxFirstPartData;
+        if (!Utilities::isRAMPointer(parts[0].data, 4) || !Utilities::isRAMPointer(base, retained))
+        {
+            captureMiss[id - 1] = "its file had not been read yet";
+            continue;
+        }
+
+        std::vector<uint8_t> geometry(retained);
+        if (!game->read(base & RamMask, retained, geometry.data()))
+        {
+            captureMiss[id - 1] = "its geometry could not be read";
+            continue;
+        }
+
+        if (Utilities::fnv1a(geometry.data(), retained) != body.geometryHash)
+        {
+            // The first part's leading word is 0 on disc and set once initialization has processed it.
+            bool processed = geometry[BcxFirstPartData] != 0 || geometry[BcxFirstPartData + 1] != 0 ||
+                             geometry[BcxFirstPartData + 2] != 0 || geometry[BcxFirstPartData + 3] != 0;
+            captureMiss[id - 1] = processed ? "it was already initialized" : "its geometry did not match the file";
+            continue;
+        }
+
+        // Put the file's pointers back so the metadata can be checked and reused at any address.
+        uint32_t relocation = base - BcxPointerBase;
+        for (uint8_t p = 0; p < model.parts; ++p)
+        {
+            parts[p].data -= relocation;
+        }
+
+        for (uint8_t c = 0; c < 3; ++c)
+        {
+            clips[c].data -= relocation;
+        }
+
+        if (Utilities::fnv1a(metadata.data(), metadataSize) != body.metadataHash)
+        {
+            captureMiss[id - 1] = "its metadata did not match the file";
+            continue;
+        }
+
+        bodies[id - 1].geometry = std::move(geometry);
+        bodies[id - 1].metadata = std::move(metadata);
+        captureDone |= bit;
+    }
+}
+
+// Playtest telemetry for the capture: one line per outcome for each field load with swapped bodies.
+void FieldModelManager::reportCaptures()
+{
+    if (captureWanted == 0)
+    {
+        return;
+    }
+
+    std::string captured, missed;
+    for (uint8_t id = 1; id <= 9; ++id)
+    {
+        uint16_t bit = uint16_t(1 << (id - 1));
+        if (captureDone & bit)
+        {
+            captured += std::string(captured.empty() ? "" : ", ") + GlobalModelNames[id - 1];
+        }
+        else if (captureWanted & bit)
+        {
+            missed += std::string(missed.empty() ? "" : "; ") + GlobalModelNames[id - 1] + " (" + (captureMiss[id - 1] ? captureMiss[id - 1] : "never attempted") + ")";
+        }
+    }
+
+    if (!captured.empty())
+    {
+        LOG("Field models: field %d: captured raw bodies: %s.", fieldID, captured.c_str());
+    }
+    if (!missed.empty())
+    {
+        LOG("Field models: field %d: bodies NOT captured: %s.", fieldID, missed.c_str());
+    }
+    captureWanted = 0;
+    captureDone = 0;
+    captureMiss.fill(nullptr);
+}
+
 // The loaded bodies, VRAM and retained BSX stay as they are; only future loads use the original bodies.
 void FieldModelManager::releaseField()
 {
@@ -670,6 +813,7 @@ void FieldModelManager::releaseField()
 
 void FieldModelManager::finishField(const char* newStatus, bool failed)
 {
+    reportCaptures();
     releaseField();
     phase = Phase::Idle;
     status = newStatus;

@@ -10,6 +10,8 @@ void WorldModule::setup(GameManager* game)
 
     BIND_EVENT_ONE_ARG(game->onModuleChanged, WorldModule::onModuleChanged);
     BIND_EVENT_ONE_ARG(game->onUpdate, WorldModule::onUpdate);
+
+    models.setup(game);
 }
 
 void WorldModule::onModuleChanged(uint8_t newGameModule)

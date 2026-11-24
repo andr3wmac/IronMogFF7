@@ -3,6 +3,7 @@
 
 #define CONST_U8  static constexpr uint8_t
 #define CONST_U16 static constexpr uint16_t
+#define CONST_U32 static constexpr uint32_t
 #define CONST_PTR static constexpr uintptr_t
 
 struct GameOffsets
@@ -129,6 +130,26 @@ struct WorldOffsets
 
     // Subtract this from a desired memory address, then divide by two to get the value to use in jump instruction.
     CONST_PTR JumpStart = 0xD09EC;
+};
+
+// World map leader model loading. See Docs/World Map Models.md.
+struct WorldModelOffsets
+{
+    CONST_PTR LeaderArchive = 0xC74C4;  // 3 x (u32 LBA, u32 bytes): Cloud, Tifa, Cid.
+    CONST_PTR LeaderFile    = 0x14A600; // Where a leader file is read to.
+    CONST_PTR Matrices      = 0x14FC00; // Native bone matrices and draw packets.
+    CONST_PTR DrawEnd       = 0x156000; // Next live buffer.
+
+    CONST_PTR MatricesInstruction = 0xB6A7C;    // ori a1, a1, 0xFC00
+    CONST_U32 MatricesOriginal    = 0x34A5FC00;
+
+    CONST_PTR PartyMembers      = 0x9D391;  // 3 x u8 character IDs the leader is chosen from.
+    CONST_PTR LeaderFlags       = 0x1159E8; // 3 x s8: negative when that leader is not loaded, which makes the game load it on next use.
+    CONST_PTR LeaderReady       = 0x115A48; // u32; while 0 the game treats the leader model as unavailable.
+    CONST_PTR LeaderIndex       = 0x115A5C; // u32
+    CONST_PTR LoadPending       = 0x115A60; // u32
+    CONST_U32 EmptySector       = 0x14;     // ISO path table: first u32 is 1, so it decompresses to nothing.
+    CONST_U32 EmptySectorBytes  = 0x800;
 };
 
 // Converts a memory address into a jump address that world scripts can use

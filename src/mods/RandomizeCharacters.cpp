@@ -75,6 +75,13 @@ void RandomizeCharacters::applyShuffle()
         game->menu.equipment.setEquipSource(id, appearance[id]);
         LOG("Characters: %s appears as %s.", CharacterNames[id], CharacterNames[appearance[id]]);
     }
+
+    // The world map has leader models for these three only.
+    static constexpr uint8_t Leaders[] = { CharacterID::Cloud, CharacterID::Tifa, CharacterID::Cid };
+    for (uint8_t i = 0; i < 3; ++i)
+    {
+        game->world.models.setLeader(i, getFieldGlobalModelID(appearance[Leaders[i]]));
+    }
     applied = true;
 }
 
@@ -82,6 +89,7 @@ void RandomizeCharacters::clearShuffle()
 {
     game->field.models.clearSwaps();
     game->battle.models.clearSwaps();
+    game->world.models.clearLeaders();
     game->menu.clearPortraits();
     game->menu.clearNameEntryDefaults();
     game->battle.limits.clearLimitSets();
@@ -120,6 +128,8 @@ void RandomizeCharacters::onDebugGUI()
 
     ImGui::TextWrapped("Field %d: %s", field.getFieldID(), field.getStatus());
     ImGui::Text("Field matches / failures: %u / %u, scene clips aliased: %u", field.getMatches(), field.getFailures(), field.getAliasedClips());
+    ImGui::TextWrapped("World map: %s", game->world.models.getStatus());
+    ImGui::Text("World leader matches / failures: %u / %u", game->world.models.getMatches(), game->world.models.getFailures());
     ImGui::TextWrapped("Battle: %s", battle.getStatus());
     ImGui::Text("Battle bodies matched / failed: %u / %u", battle.getMatches(), battle.getFailures());
     ImGui::TextWrapped("Limit breaks: %s", game->battle.limits.getStatus());

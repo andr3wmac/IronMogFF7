@@ -248,6 +248,17 @@ public:
         return (value & (T(1) << bitIndex)) != 0;
     }
 
+    // A fast non-cryptographic hash function
+    static uint32_t fnv1a(const uint8_t* data, uint32_t size)
+    {
+        uint32_t hash = 2166136261u;
+        for (uint32_t i = 0; i < size; ++i)
+        {
+            hash = (hash ^ data[i]) * 16777619u;
+        }
+        return hash;
+    }
+
     static uint64_t makeSeed64(uint32_t seed, uint32_t data)
     {
         uint64_t combined = (uint64_t(data) << 32) | seed;
