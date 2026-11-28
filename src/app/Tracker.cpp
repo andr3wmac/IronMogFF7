@@ -18,12 +18,13 @@ static constexpr uint16_t RevealMoments[9] = {
     36,            // Aerith: selling flowers on arrival in Sector 8.
     259,           // Red XIII: Hojo's specimen on floor 67.
     NeverByMoment, // Yuffie
-    442,           // Cait Sith: joins at the Gold Saucer.
+    442,           // Cait Sith: joins at the Gold Saucer (also revealed on entering the field he first appears in).
     NeverByMoment, // Vincent
     538,           // Cid: met by the Tiny Bronco.
 };
 
 static constexpr uint16_t SeventhHeavenField = 154; // mds7pb_1
+static constexpr uint16_t CaitSithField = 505;      // Gold Saucer, where Cait Sith first appears before joining
 static constexpr uint16_t CoffinRoomField = 303;    // sininb2, Vincent's coffin in the Shinra Mansion basement
 static constexpr uint16_t MysteryNinjaFormations[2] = {268, 279}; // Yuffie's forest encounters, all levels
 
@@ -190,6 +191,11 @@ void Tracker::updateSightings(uint16_t gameMoment)
     if (fieldID == SeventhHeavenField)
     {
         sightedMask |= 1 << CharacterID::Tifa;
+    }
+
+    if (fieldID == CaitSithField)
+    {
+        sightedMask |= 1 << CharacterID::CaitSith;
     }
 
     if (fieldID == CoffinRoomField)
