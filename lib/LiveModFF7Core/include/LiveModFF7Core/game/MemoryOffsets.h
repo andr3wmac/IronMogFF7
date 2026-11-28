@@ -87,6 +87,16 @@ struct FieldModelOffsets
     CONST_PTR BsxStaging        = 0x1B0000; // Decompressed BSX while the field loads.
 };
 
+// Kernel streaming read-and-decompress (0x80033E74). The LZS decompressor runs a sector at a time
+// from the read callback and saves its registers here between sectors.
+struct KernelReadOffsets
+{
+    CONST_PTR ReadState       = 0x71A60; // uint32_t, 0 when no disc read is in progress.
+    CONST_PTR LzsOutput       = 0x34CF4; // uint32_t output position saved at the last sector boundary.
+    CONST_PTR LzsOutputStart  = 0x34CFC; // uint32_t destination of the current or last decompression.
+    static constexpr uint32_t LzsReach = 0x1000 + 18; // Window size plus longest match: how far back a copy can read.
+};
+
 struct FieldScriptOffsets
 {
     // List of uint16_t each is a pointer to current line of field script being executed for that group.

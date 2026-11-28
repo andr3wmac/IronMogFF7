@@ -571,6 +571,22 @@ void FieldModelManager::prepareLightingReserve()
         return;
     }
 
+    // The BSX is decompressed into the staging buffer as it is read, and LZS rebuilds later bytes by
+    // copying earlier output. Editing the header while the decompressor can still copy from it spreads
+    // the edit into later data: on field 290 the lighting offset's low byte became eight parts' textured
+    // triangle counts, whose packets then overran other models' draw buffers and hung the GPU. So wait
+    // until the decompressor is past copying range of the edit, has moved on to another file, or the
+    // disc is idle. Its saved position lags the real one, so this errs towards waiting.
+    uint32_t edit = BsxStagingStart + lighting.modelHeaderOffset + 12;
+    uint32_t bsxEnd = BsxStagingStart + lighting.bsxBytes;
+    bool decompressingBsx = game->read<uint32_t>(KernelReadOffsets::LzsOutputStart) == BsxStagingStart;
+    bool pastEdit = game->read<uint32_t>(KernelReadOffsets::LzsOutput) >= std::min(edit + 4 + KernelReadOffsets::LzsReach, bsxEnd);
+    bool readIdle = game->read<uint32_t>(KernelReadOffsets::ReadState) == 0;
+    if (decompressingBsx && !pastEdit && !readIdle)
+    {
+        return;
+    }
+
     game->write<uint32_t>(FieldModelOffsets::BsxStaging + lighting.modelHeaderOffset + 12, lighting.lightingOffset + extraLightingBytes);
     phase = Phase::AwaitInit;
     status = "Lighting reserve enlarged; waiting for native model initialization.";
