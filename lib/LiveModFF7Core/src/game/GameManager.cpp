@@ -4,6 +4,7 @@
 #include "LiveModFF7Core/utilities/Logging.h"
 #include "LiveModFF7Core/utilities/Utilities.h"
 
+#include <algorithm>
 #include <thread>
 #include <chrono>
 
@@ -199,9 +200,51 @@ void GameManager::shutdown()
     }
 }
 
+double GameManager::getTimeSinceFrame() const
+{
+    return Utilities::getTimeMS() - lastFrameTime;
+}
+
+GameManager::UpdateIntervals GameManager::getUpdateIntervals() const
+{
+    return {intervalAverage.load(), intervalP99.load(), intervalMax.load()};
+}
+
+// Summarizes the time between update starts once a second, which includes the loop's sleep.
+void GameManager::recordUpdateInterval(double now)
+{
+    if (lastUpdateStart > 0.0)
+    {
+        intervals.push_back(float(now - lastUpdateStart));
+    }
+    else
+    {
+        intervalWindowStart = now;
+    }
+    lastUpdateStart = now;
+
+    if (now - intervalWindowStart < 1000.0 || intervals.empty())
+    {
+        return;
+    }
+    double total = 0.0;
+    for (float interval : intervals)
+    {
+        total += interval;
+    }
+    intervalAverage = total / intervals.size();
+    intervalMax = *std::max_element(intervals.begin(), intervals.end());
+    auto p99 = intervals.begin() + (intervals.size() * 99) / 100;
+    std::nth_element(intervals.begin(), p99, intervals.end());
+    intervalP99 = *p99;
+    intervals.clear();
+    intervalWindowStart = now;
+}
+
 bool GameManager::update()
 {
     double currentTime = Utilities::getTimeMS();
+    recordUpdateInterval(currentTime);
     
     // If read/write errors have occurred then connection has been broken.
     if (emulator->pollErrors())
@@ -361,6 +404,7 @@ bool GameManager::update()
     {
         frameNumber = newFrameNumber;
         updatesSinceFrame = 0;
+        lastFrameTime = currentTime;
 
         if (emulatorPaused)
         {

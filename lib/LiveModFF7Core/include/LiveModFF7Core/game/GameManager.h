@@ -62,6 +62,18 @@ public:
     // Returns how long the last update() took in ms.
     double getLastUpdateDuration() { return lastUpdateDuration; }
 
+    // How long game frames have been stalled, in ms. Call from the game manager thread.
+    double getTimeSinceFrame() const;
+
+    // Time between the starts of consecutive updates over the last second, in ms. Safe from any thread.
+    struct UpdateIntervals
+    {
+        double average = 0.0;
+        double p99 = 0.0;
+        double max = 0.0;
+    };
+    UpdateIntervals getUpdateIntervals() const;
+
     GameVersion getGameVersion() { return gameVersion; }
     uint8_t getGameModule() { return gameModule; }
     uint16_t getGameMoment();
@@ -198,6 +210,13 @@ private:
     bool emulatorPaused = false;
     bool fastUpdates = false;
     double lastUpdateDuration = 0.0;
+    double lastFrameTime = 0.0;
+
+    void recordUpdateInterval(double now);
+    double lastUpdateStart = 0.0;
+    double intervalWindowStart = 0.0;
+    std::vector<float> intervals;
+    std::atomic<double> intervalAverage = 0.0, intervalP99 = 0.0, intervalMax = 0.0;
     uint32_t seed = 0;
     uint8_t gameModule = 0;
     uint32_t frameNumber = 0;

@@ -323,21 +323,47 @@ void Platform::debuggerLog(const std::string& message)
     OutputDebugStringA(message.c_str());
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+// Sleeps on a high resolution waitable timer (Windows 10 1803+) until just before the target, then
+// spins the rest. The timer typically wakes within a few tenths of a millisecond, doesn't depend on
+// timeBeginPeriod (which Windows 11 ignores for minimized apps), and leaves the core idle, unlike
+// spinning the whole wait. Falls back to a tick sleep plus spin where the timer isn't available.
 // Based on: https://blog.bearcats.nl/perfect-sleep-function/
 void Platform::sleep(double sleepTimeMS)
 {
-    auto t0 = std::chrono::steady_clock::now();
-    auto target = t0 + std::chrono::nanoseconds(int64_t(sleepTimeMS * 1e6));
+    using namespace std::chrono;
+    auto target = steady_clock::now() + nanoseconds(int64_t(sleepTimeMS * 1e6));
 
-    // Sleep
-    int ticks = (int)(sleepTimeMS - 1.02);
-    if (ticks > 0)
+    // Spin only this much at the end, covering the timer's usual lateness.
+    constexpr double SpinMS = 0.25;
+
+    thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (timer != nullptr)
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(ticks));
+        double waitMS = sleepTimeMS - SpinMS;
+        if (waitMS > 0.0)
+        {
+            LARGE_INTEGER due;
+            due.QuadPart = -int64_t(waitMS * 10000.0); // Relative, in 100 ns units.
+            if (SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0))
+            {
+                WaitForSingleObject(timer, INFINITE);
+            }
+        }
+    }
+    else
+    {
+        int ticks = (int)(sleepTimeMS - 1.02);
+        if (ticks > 0)
+        {
+            std::this_thread::sleep_for(milliseconds(ticks));
+        }
     }
 
-    // Spin
-    while (std::chrono::steady_clock::now() < target)
+    while (steady_clock::now() < target)
     {
         YieldProcessor();
     }

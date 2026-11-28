@@ -246,12 +246,6 @@ void FieldModelManager::onLoadUpdate()
         onModuleChanged(module);
     }
 
-    if (hasSwaps())
-    {
-        // Loader windows are short and frames stall while loading, so keep polling quickly.
-        game->requestFastUpdates();
-    }
-
     if (module != GameModule::Field)
     {
         return;
@@ -273,6 +267,8 @@ void FieldModelManager::onLoadUpdate()
         }
         if (phase != Phase::Idle)
         {
+            // Loader windows are short and frames stall while loading, so keep polling quickly.
+            game->requestFastUpdates();
             updateField();
         }
     }

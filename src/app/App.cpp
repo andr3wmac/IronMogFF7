@@ -300,9 +300,10 @@ void App::runGameManager(ConnectionTarget target)
             break;
         }
 
-        // Sleep longer if the emulator is paused so we lower our CPU usage. Loaders still need
-        // full rate updates while the game's frame counter is stalled during loads.
-        if (game->isPaused() && !game->needsFastUpdates())
+        // Sleep longer if the emulator is paused so we lower our CPU usage. Loads also stall the
+        // frame counter, so the slow rate waits for a second of stalled frames, which no load
+        // reaches before a loader has asked for full rate updates.
+        if (game->isPaused() && !game->needsFastUpdates() && game->getTimeSinceFrame() > 1000.0)
         {
             Platform::sleep(16.67);
         }

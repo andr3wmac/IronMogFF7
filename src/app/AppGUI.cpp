@@ -712,6 +712,10 @@ void App::drawDebugPanel()
     std::string updateDurationText = "Update Time: " + std::to_string(updateDuration) + "ms";
     ImGui::Text(updateDurationText.c_str());
 
+    // Time between updates, including the loop's sleep, over the last second.
+    GameManager::UpdateIntervals intervals = game->getUpdateIntervals();
+    ImGui::Text("Update Interval: avg %.2fms, p99 %.2fms, max %.2fms", intervals.average, intervals.p99, intervals.max);
+
     // Frame Number
     uint32_t frameNumber = game->read<uint32_t>(GameOffsets::FrameNumber);
     std::string frameNumberText = "Frame Number: " + std::to_string(frameNumber);

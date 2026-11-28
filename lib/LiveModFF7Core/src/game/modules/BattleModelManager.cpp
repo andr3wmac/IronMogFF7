@@ -133,14 +133,10 @@ void BattleModelManager::onLoadUpdate()
         onModuleChanged(module);
     }
 
-    if (!hasSwaps())
-    {
-        return;
-    }
-
-    game->requestFastUpdates();
+    // The battle loader's windows are short and frames stall while loading, so poll quickly then.
     if (module == GameModule::Battle && pending)
     {
+        game->requestFastUpdates();
         updateBattle();
     }
 }
