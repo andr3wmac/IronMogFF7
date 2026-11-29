@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/Cheats.h"
 #include "app/MusicManager.h"
 #include "app/Tracker.h"
 #include "AppFrame/Application.h"
@@ -94,6 +95,7 @@ protected:
 
     AppFrame::GUIImage logo;
     Tracker tracker;
+    Cheats cheats;
     MusicManager musicManager;
     std::vector<AppFrame::GUIImage> characterPortraits;
     AppFrame::GUIImage deadIcon;

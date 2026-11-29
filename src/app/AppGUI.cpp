@@ -1123,91 +1123,40 @@ static std::vector<SearchEntry> buildMateriaEntries()
     return buildSearchEntries(GameData::materia, nullptr);
 }
 
-// Adds quantity of an item, stacking onto an existing slot if there is one. Stacks are capped at 99.
-static void addItemToInventory(GameManager* game, uint16_t addItemID, int quantity)
-{
-    for (int i = 0; i < 320; ++i)
-    {
-        uint16_t itemData = game->read<uint16_t>(GameOffsets::Inventory + (i * 2));
-        uint16_t itemID = (itemData & 0x01FF);
-        if (itemData == 0xFFFF || itemID != addItemID)
-        {
-            continue;
-        }
-
-        int itemQuantity = std::min((itemData >> 9) + quantity, 99);
-        uint16_t newItemData = (static_cast<uint16_t>(itemQuantity) << 9) | (itemID & 0x01FF);
-        game->write<uint16_t>(GameOffsets::Inventory + (i * 2), newItemData);
-        LOG("Cheats: increased inventory item %d to %d", itemID, itemQuantity);
-        return;
-    }
-
-    for (int i = 0; i < 320; ++i)
-    {
-        uint16_t itemData = game->read<uint16_t>(GameOffsets::Inventory + (i * 2));
-        if (itemData != 0xFFFF)
-        {
-            continue;
-        }
-
-        int itemQuantity = std::min(quantity, 99);
-        uint16_t newItemData = (static_cast<uint16_t>(itemQuantity) << 9) | (addItemID & 0x01FF);
-        game->write<uint16_t>(GameOffsets::Inventory + (i * 2), newItemData);
-        LOG("Cheats: added %d of item %d to inventory", itemQuantity, addItemID);
-        return;
-    }
-
-    LOG("Cheats: inventory is full, could not add item %d", addItemID);
-}
-
-// Adds a materia with 0 AP to the first empty materia slot.
-static void addMateriaToInventory(GameManager* game, uint8_t addMateriaID)
-{
-    for (int i = 0; i < 200; ++i)
-    {
-        uint32_t materiaData = game->read<uint32_t>(GameOffsets::MateriaInventory + (i * 4));
-        if (materiaData != UINT32_MAX)
-        {
-            continue;
-        }
-
-        game->write<uint32_t>(GameOffsets::MateriaInventory + (i * 4), addMateriaID);
-        LOG("Cheats: added materia %d to inventory", addMateriaID);
-        return;
-    }
-
-    LOG("Cheats: materia inventory is full, could not add materia %d", addMateriaID);
-}
-
 void App::drawCheatsPanel()
 {
-    if (connectionState != ConnectionState::Connected || game == nullptr || game->getState() != GameManager::GameState::InGame)
+    // The whole panel is always drawn, just disabled until there's a game to apply cheats to.
+    bool available = connectionState == ConnectionState::Connected && game != nullptr && game->getState() == GameManager::GameState::InGame;
+    if (!available)
     {
         ImGui::TextDisabled("Cheats are available once connected and in game.");
-        return;
     }
 
-    if (ImGui::Button("Disable Encounters"))
+    ImGui::BeginDisabled(!available);
+
+    ImGui::SeparatorText("General");
+
+    bool disableEncounters = cheats.disableEncounters;
+    if (ImGui::Checkbox("Disable Encounters", &disableEncounters))
     {
-        game->write<uint8_t>(0x9AC2F, 0xFF);
+        cheats.disableEncounters = disableEncounters;
     }
+    ImGui::SetItemTooltip("Stops random encounters on fields and the world map until unchecked.");
 
     if (ImGui::Button("Recover Party"))
     {
-        std::array<uint8_t, 3> partyIDs = game->getPartyIDs();
-        for (int i = 0; i < 3; ++i)
-        {
-            uint8_t id = partyIDs[i];
-            if (id == 0xFF)
-            {
-                continue;
-            }
-
-            uintptr_t characterOffset = getCharacterDataOffset(id);
-            uint16_t maxHP = game->read<uint16_t>(characterOffset + CharacterDataOffsets::MaxHP);
-            game->write<uint16_t>(characterOffset + CharacterDataOffsets::CurrentHP, maxHP);
-        }
+        cheats.recoverParty();
     }
+
+    ImGui::SeparatorText("Battle");
+
+    ImGui::BeginDisabled(!available || !game->inBattle());
+    if (ImGui::Button("Weaken Enemies"))
+    {
+        cheats.weakenEnemies();
+    }
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Sets every enemy in the current battle to 1 HP.");
 
     ImGui::SeparatorText("Inventory");
 
@@ -1219,49 +1168,43 @@ void App::drawCheatsPanel()
     const float quantityWidth = DPI(90.0f);
     const float buttonWidth = DPI(110.0f);
 
-    static int addItemID = -1;
-    static int addItemQuantity = 1;
     ImGui::SetNextItemWidth(comboWidth);
-    drawSearchableCombo("##AddItem", addItemID, itemEntries, "Select item...");
+    drawSearchableCombo("##AddItem", cheats.addItemID, itemEntries, "Select item...");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(quantityWidth);
-    if (ImGui::InputInt("##AddItemQuantity", &addItemQuantity))
+    if (ImGui::InputInt("##AddItemQuantity", &cheats.addItemQuantity))
     {
-        addItemQuantity = std::clamp(addItemQuantity, 1, 99);
+        cheats.addItemQuantity = std::clamp(cheats.addItemQuantity, 1, 99);
     }
     ImGui::SameLine();
-    ImGui::BeginDisabled(addItemID < 0);
+    ImGui::BeginDisabled(cheats.addItemID < 0);
     if (ImGui::Button("Add Item", ImVec2(buttonWidth, 0.0f)))
     {
-        addItemToInventory(game, (uint16_t)addItemID, addItemQuantity);
+        cheats.addItem((uint16_t)cheats.addItemID, cheats.addItemQuantity);
     }
     ImGui::EndDisabled();
 
-    static int addMateriaID = -1;
     ImGui::SetNextItemWidth(comboWidth);
-    drawSearchableCombo("##AddMateria", addMateriaID, materiaEntries, "Select materia...");
+    drawSearchableCombo("##AddMateria", cheats.addMateriaID, materiaEntries, "Select materia...");
     ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f + quantityWidth);
-    ImGui::BeginDisabled(addMateriaID < 0);
+    ImGui::BeginDisabled(cheats.addMateriaID < 0);
     if (ImGui::Button("Add Materia", ImVec2(buttonWidth, 0.0f)))
     {
-        addMateriaToInventory(game, (uint8_t)addMateriaID);
+        cheats.addMateria((uint8_t)cheats.addMateriaID);
     }
     ImGui::EndDisabled();
 
-    // Gil caps at 999,999,999 in game, so both the amount and the resulting total are clamped to that.
-    const int maxGil = 999999999;
-    static int addGilAmount = 10000;
+    // Gil caps at 999,999,999 in game, so the amount is clamped to that too.
     ImGui::SetNextItemWidth(comboWidth);
-    if (ImGui::InputInt("##AddGilAmount", &addGilAmount, 1000, 10000))
+    if (ImGui::InputInt("##AddGilAmount", &cheats.addGilAmount, 1000, 10000))
     {
-        addGilAmount = std::clamp(addGilAmount, 1, maxGil);
+        cheats.addGilAmount = std::clamp(cheats.addGilAmount, 1, 999999999);
     }
     ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 2.0f + quantityWidth);
     if (ImGui::Button("Add Gil", ImVec2(buttonWidth, 0.0f)))
     {
-        uint32_t gil = game->read<uint32_t>(GameOffsets::Gil);
-        uint32_t newGil = (uint32_t)std::min<uint64_t>((uint64_t)gil + addGilAmount, maxGil);
-        game->write<uint32_t>(GameOffsets::Gil, newGil);
-        LOG("Cheats: added %d gil (%u -> %u)", addGilAmount, gil, newGil);
+        cheats.addGil(cheats.addGilAmount);
     }
+
+    ImGui::EndDisabled();
 }

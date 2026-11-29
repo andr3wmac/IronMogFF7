@@ -249,6 +249,7 @@ bool App::startGameManager()
     BIND_EVENT(game->onStart, App::onStart);
     game->setup(selectedGameVersion, Utilities::hexStringToSeed(seedValue));
     tracker.setup(game);
+    cheats.setup(game);
 
     // Set up the mods after the engine so the seed is ready and their event
     // listeners are bound before the ban-enforcement listeners below.
@@ -334,6 +335,7 @@ void App::stopGameManager()
 
     // The manager thread is gone, so the GameManager can be safely torn down here on the GUI thread.
     tracker.reset();
+    cheats.reset();
     ModManager::shutdown(game);
     delete game;
     game = nullptr;
