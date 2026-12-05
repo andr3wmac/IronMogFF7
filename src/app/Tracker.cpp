@@ -20,13 +20,13 @@ static constexpr uint16_t RevealMoments[9] = {
     NeverByMoment, // Yuffie
     442,           // Cait Sith: joins at the Gold Saucer (also revealed on entering the field he first appears in).
     NeverByMoment, // Vincent
-    538,           // Cid: met by the Tiny Bronco.
+    535,           // Cid: met by the Tiny Bronco.
 };
 
 static constexpr uint16_t SeventhHeavenField = 154; // mds7pb_1
 static constexpr uint16_t CaitSithField = 505;      // Gold Saucer, where Cait Sith first appears before joining
 static constexpr uint16_t CoffinRoomField = 303;    // sininb2, Vincent's coffin in the Shinra Mansion basement
-static constexpr uint16_t MysteryNinjaFormations[2] = {268, 279}; // Yuffie's forest encounters, all levels
+static constexpr uint16_t YuffieRecruitField = 573; // Where Yuffie is unmasked after the Mystery Ninja fight. The fight itself still shows her own model, so it can't reveal her
 
 // The opening (field 116, md1stin) is all game moment 0. Its director script (group 0) requests Barret's
 // jump off the train, then Cloud's. CSR's disc 1 drops the FMV from this script, which moves them, so they
@@ -203,6 +203,11 @@ void Tracker::updateSightings(uint16_t gameMoment)
         sightedMask |= 1 << CharacterID::Vincent;
     }
 
+    if (fieldID == YuffieRecruitField)
+    {
+        sightedMask |= 1 << CharacterID::Yuffie;
+    }
+
     if (gameMoment == 0 && fieldID == OpeningField && game->getGameModule() == GameModule::Field)
     {
         uint8_t script[DirectorScriptSize];
@@ -217,15 +222,6 @@ void Tracker::updateSightings(uint16_t gameMoment)
                     sightedMask |= 1 << cue.character;
                 }
             }
-        }
-    }
-
-    if (game->getGameModule() == GameModule::Battle)
-    {
-        uint16_t formation = game->read<uint16_t>(BattleOffsets::ActiveFormationID);
-        if (formation >= MysteryNinjaFormations[0] && formation <= MysteryNinjaFormations[1])
-        {
-            sightedMask |= 1 << CharacterID::Yuffie;
         }
     }
 }
