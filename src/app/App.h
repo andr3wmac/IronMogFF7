@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/Cheats.h"
+#include "app/mcp/MCPServer.h"
 #include "app/MusicManager.h"
 #include "app/Tracker.h"
 #include "AppFrame/Application.h"
@@ -8,6 +9,7 @@
 #include "utilities/StringList.h"
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -23,6 +25,7 @@
 #define APP_VERSION_PATCH 4
 #define APP_VERSION_STRING "v0.8.4"
 #define APP_SETTINGS_FOLDER "settings"
+#define APP_MCP_DEFAULT_PORT 4087
 
 class App : public AppFrame::Application
 {
@@ -73,6 +76,10 @@ public:
     void reconnect();
     void stopGameManager();
 
+    // Queues an action to run on the manager thread during its next update. Returns false if no game is
+    // connected. Safe to call from any thread. The GameManager is only valid for the duration of the action.
+    bool queueGameAction(std::function<void(GameManager&)> action);
+
 protected:
     // Everything the manager thread needs to connect, resolved on the GUI thread before it starts.
     struct ConnectionTarget
@@ -89,6 +96,12 @@ protected:
 
     // Reconnects when the game goes from the main menu to in game, so settings changed on the main menu apply.
     void checkForGameStart();
+
+    // MCP server. Tools are registered once (in mcp/MCPTools.cpp), then the server is started and
+    // stopped on the GUI thread to match the preferences.
+    void registerMCPTools();
+    void updateMCPServer();
+    void drawMCPPreferences();
 
     void setConnectionStatus(ConnectionState state, const std::string& status);
     std::string getConnectionStatus();
@@ -116,6 +129,9 @@ protected:
     // The GameManager is created, set up, and deleted on the GUI thread only. The manager thread
     // connects and runs updates in between.
     GameManager* game = nullptr;
+    // Held while the GUI thread creates or deletes the GameManager, and by other threads (MCP requests)
+    // while they use the pointer. The GUI and manager threads don't need it to read the pointer.
+    std::mutex gameMutex;
     std::thread* managerThread = nullptr;
     std::atomic<bool> managerRunning = false;
     std::atomic<bool> stopRequested = false;
@@ -141,6 +157,12 @@ protected:
     // The seed can change on the manager thread (loaded from a save), it's handed to the GUI through these.
     std::atomic<uint32_t> pendingSeed = 0;
     std::atomic<bool> seedPending = false;
+
+    // MCP server, saved in app.ini. A failed start isn't retried until the settings change.
+    MCPServer mcpServer;
+    bool mcpEnabled = false;
+    int mcpPort = APP_MCP_DEFAULT_PORT;
+    bool mcpStartFailed = false;
 
     AppFrame::AppConfig configure() const override;
     bool onInitialize() override;

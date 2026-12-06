@@ -685,6 +685,52 @@ void App::drawPreferencesPanel()
     {
         ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
     }
+
+    drawMCPPreferences();
+}
+
+void App::drawMCPPreferences()
+{
+    ImGui::SeparatorText("MCP Server");
+    ImGui::TextWrapped("Lets AI assistants that support the Model Context Protocol read and write the game's memory through LiveMod. It can only be reached from this computer.");
+
+    bool saveMCP = false;
+    if (ImGui::Checkbox("Enable MCP Server", &mcpEnabled))
+    {
+        mcpStartFailed = false;
+        saveMCP = true;
+    }
+
+    ImGui::SetNextItemWidth(DPI(120.0f));
+    ImGui::InputInt("Port", &mcpPort, 0, 0);
+    if (ImGui::IsItemDeactivatedAfterEdit())
+    {
+        mcpPort = std::clamp(mcpPort, 1, 65535);
+
+        // Restarts on the new port next frame.
+        mcpServer.stop();
+        mcpStartFailed = false;
+        saveMCP = true;
+    }
+
+    if (mcpServer.isRunning())
+    {
+        std::string url = "http://127.0.0.1:" + std::to_string(mcpServer.getPort()) + "/mcp";
+        ImGui::Text("Listening on %s", url.c_str());
+    }
+    else if (mcpEnabled && mcpStartFailed)
+    {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Couldn't listen on port %d. Is it already in use?", mcpPort);
+    }
+    else
+    {
+        ImGui::TextDisabled("Not running.");
+    }
+
+    if (saveMCP && ImGui::GetIO().IniFilename)
+    {
+        ImGui::SaveIniSettingsToDisk(ImGui::GetIO().IniFilename);
+    }
 }
 
 void App::drawDebugPanel()

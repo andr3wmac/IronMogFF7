@@ -130,11 +130,17 @@ bool App::onInitialize()
     // Load any settings files
     scanSettings(APP_SETTINGS_FOLDER, "Default");
 
+    // The server itself starts from onFrame once app.ini has been read.
+    registerMCPTools();
+
     return true;
 }
 
 void App::onShutdown()
 {
+    // Stop MCP requests first, they queue work on the manager thread.
+    mcpServer.stop();
+
     // Stop the manager thread before anything it uses is torn down (GUI, statics, audio).
     stopGameManager();
     Platform::shutdown();
@@ -150,6 +156,7 @@ void App::onFrame()
 
     // Done outside of draw() so it happens regardless of which tab is visible.
     checkForGameStart();
+    updateMCPServer();
 
     draw();
 }
@@ -245,7 +252,10 @@ bool App::startGameManager()
 
     // Setup doesn't touch emulator memory, so it's done here on the GUI thread. That keeps every
     // mod's manager pointer owned by this thread and never changing while the GUI reads it.
-    game = new GameManager();
+    {
+        std::lock_guard<std::mutex> lock(gameMutex);
+        game = new GameManager();
+    }
     BIND_EVENT(game->onStart, App::onStart);
     game->setup(selectedGameVersion, Utilities::hexStringToSeed(seedValue));
     tracker.setup(game);
@@ -337,10 +347,43 @@ void App::stopGameManager()
     tracker.reset();
     cheats.reset();
     ModManager::shutdown(game);
-    delete game;
-    game = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gameMutex);
+        delete game;
+        game = nullptr;
+    }
 
     previousState.reset();
+}
+
+void App::updateMCPServer()
+{
+    if (mcpEnabled && !mcpServer.isRunning() && !mcpStartFailed)
+    {
+        mcpStartFailed = !mcpServer.start(mcpPort);
+    }
+    else if (!mcpEnabled && mcpServer.isRunning())
+    {
+        mcpServer.stop();
+    }
+}
+
+bool App::queueGameAction(std::function<void(GameManager&)> action)
+{
+    std::lock_guard<std::mutex> lock(gameMutex);
+    if (game == nullptr || !game->isConnected())
+    {
+        return false;
+    }
+
+    // Queued actions only run inside update(), and the GameManager is only deleted after the manager
+    // thread has exited, so it's still alive whenever the action runs.
+    GameManager* target = game;
+    game->queueAction([target, action = std::move(action)]()
+    {
+        action(*target);
+    });
+    return true;
 }
 
 void App::checkForGameStart()
@@ -569,6 +612,12 @@ void App::guiSettingsRead(const char* section, const char* line)
             return;
         }
     }
+
+    if (strcmp(section, "MCP") == 0)
+    {
+        if (readBool("Enabled", &mcpEnabled)) return;
+        if (readInt("Port", &mcpPort)) return;
+    }
 }
 
 void App::guiSettingsWrite(ImGuiTextBuffer* buf)
@@ -589,4 +638,8 @@ void App::guiSettingsWrite(ImGuiTextBuffer* buf)
         (int)(accentColor[0] * 255.0f + 0.5f),
         (int)(accentColor[1] * 255.0f + 0.5f),
         (int)(accentColor[2] * 255.0f + 0.5f));
+
+    buf->append("[IronMogFF7][MCP]\n");
+    buf->appendf("Enabled=%d\n", mcpEnabled ? 1 : 0);
+    buf->appendf("Port=%d\n\n", mcpPort);
 }
