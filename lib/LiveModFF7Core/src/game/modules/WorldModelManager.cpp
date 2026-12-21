@@ -25,9 +25,6 @@ static constexpr std::array<uint8_t, 3> LeaderGlobalIDs = {1, 4, 6};
 // Byte sizes of the three leader files, identical on US and CSR, which identify the resident table.
 static constexpr std::array<uint32_t, 3> LeaderFileBytes = {0x3093, 0x33AB, 0x314F};
 
-// Decompressed sizes of the leader files, which is how far each reaches from the load address.
-static constexpr std::array<uint32_t, 3> LeaderFileSizes = {0x4DB8, 0x5300, 0x552C};
-
 // Frame counts of each leader's clips. Clip 0 stands and clip 1 runs; a replacement plays its standing
 // pose for the others, over the same number of frames.
 static const std::array<std::vector<uint16_t>, 3> LeaderClipFrames = {{
@@ -385,18 +382,6 @@ void WorldModelManager::prepareLeader()
         return;
     }
 
-    // The draw buffers of a larger body start earlier. The patch has to be in place before the code
-    // first runs, so the game's own leader uses the moved buffers too, and must clear its file.
-    if (matrices != (0x80000000 | WorldModelOffsets::Matrices))
-    {
-        if (FileAddress + LeaderFileSizes[leaderIndex] > matrices)
-        {
-            finish("The replacement's draw buffers would overlap the original leader's file; the original leader was kept.", true);
-            return;
-        }
-        game->write<uint32_t>(WorldModelOffsets::MatricesInstruction, (WorldModelOffsets::MatricesOriginal & 0xFFFF0000) | (matrices & 0xFFFF));
-        buffersMoved = true;
-    }
     wantedEntry = (uint64_t(WorldModelOffsets::EmptySectorBytes) << 32) | WorldModelOffsets::EmptySector;
     phase = Phase::AwaitNative;
     status = "Waiting for the original leader to load.";
@@ -419,21 +404,12 @@ void WorldModelManager::awaitNative()
         {
             game->write<uint64_t>(leaderEntry(leaderIndex), wantedEntry);
         }
-        if (buffersMoved && game->read<uint32_t>(WorldModelOffsets::MatricesInstruction) == WorldModelOffsets::MatricesOriginal)
-        {
-            game->write<uint32_t>(WorldModelOffsets::MatricesInstruction, (WorldModelOffsets::MatricesOriginal & 0xFFFF0000) | (matrices & 0xFFFF));
-        }
         return;
     }
 
     if (file.empty())
     {
         verifyLeader();
-        return;
-    }
-    if (loadedMatrices != matrices)
-    {
-        finish("The original leader loaded before its draw buffers could be moved; it was kept.", true);
         return;
     }
 
@@ -459,6 +435,16 @@ void WorldModelManager::replaceLeader()
     }
 
     game->write(WorldModelOffsets::LeaderFile, file.data(), file.size());
+
+    // A larger body's draw buffers start earlier. Only the load callback (0x800B6A4C) reads this
+    // address, passing it to model initialization on every leader load, so moving it now affects the
+    // reload alone. The game's own leader keeps its buffers, which matters for Tifa and Cid, whose
+    // files reach past where a large body's buffers start (Red XIII as Tifa was refused before).
+    if (matrices != (0x80000000 | WorldModelOffsets::Matrices))
+    {
+        game->write<uint32_t>(WorldModelOffsets::MatricesInstruction, (WorldModelOffsets::MatricesOriginal & 0xFFFF0000) | (matrices & 0xFFFF));
+        buffersMoved = true;
+    }
     game->write<uint64_t>(leaderEntry(leaderIndex), wantedEntry);
     entryRedirected = true;
     game->write<int8_t>(WorldModelOffsets::LeaderFlags + leaderIndex, -1);

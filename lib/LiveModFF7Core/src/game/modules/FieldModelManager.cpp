@@ -320,8 +320,14 @@ void FieldModelManager::onModuleChanged(uint8_t newModule)
 
 void FieldModelManager::onFieldChanged(uint16_t newFieldID)
 {
-    // The field has finished loading; no attempt may outlive it with edits in place.
-    if (phase != Phase::Idle && newFieldID == fieldID)
+    // The field change event only means the field's scripts are in memory, which can be before its
+    // models have loaded: on CSR's quick transition into field 707 it came right after the resize.
+    // Ending the attempt then restored the native archive entries before the body reads, so original
+    // bodies were read into records resized for the replacements and the game hung on a white screen.
+    // So only end an attempt here once native initialization has finished; until then the load is
+    // still running and onLoadUpdate sees it through.
+    bool initialized = fieldLoaderPresent(game) && modelsInitialized(game);
+    if (phase != Phase::Idle && newFieldID == fieldID && initialized)
     {
         updateField();
         if (phase != Phase::Idle)
@@ -331,7 +337,8 @@ void FieldModelManager::onFieldChanged(uint16_t newFieldID)
     }
 
     // The field is shown, so its models are loaded even if initialization was never seen finishing.
-    if (modelsLoading)
+    // While they are still loading, onLoadUpdate reports them once initialization finishes.
+    if (modelsLoading && initialized)
     {
         LOG("Field models: field %d was shown before its models were seen finishing initialization.", newFieldID);
         notifyModelsReady();

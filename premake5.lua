@@ -43,10 +43,15 @@ project "LiveModFF7"
         "_CRT_SECURE_NO_WARNINGS",
         "_CRT_NONSTDC_NO_DEPRECATE",
         "_USE_MATH_DEFINES",
+
+        -- Exceptions are off, so the header-only libraries in lib/ need to be told.
+        "CPPHTTPLIB_NO_EXCEPTIONS",
+        "JSON_NOEXCEPTION",
     }
 
     includedirs {
         path.join(ROOT_DIR, "src/"),
+        path.join(ROOT_DIR, "lib/"),
         path.join(LIVEMOD_DIR, "include/"),
         path.join(APPFRAME_DIR, "include/"),
     }

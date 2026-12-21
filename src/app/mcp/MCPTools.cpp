@@ -6,6 +6,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -29,6 +32,9 @@ namespace
 
     // The manager thread updates every 1 to 17ms, so this only trips if it's stuck.
     const std::chrono::milliseconds GameCallTimeout(2000);
+
+    // Where dump_memory writes, relative to LiveMod's working directory.
+    const char* DumpFolder = "captures/ram";
 
     const char* NotConnectedMessage = "LiveMod isn't connected to the emulator. Connect from LiveMod's Setup panel first.";
 
@@ -248,6 +254,36 @@ namespace
         return text;
     }
 
+    // A dump file name is a plain name inside the dump folder: letters, digits, '-', '_' and '.', and no
+    // leading '.', so it can't name a path elsewhere. Adds ".bin" when there's no extension.
+    bool makeDumpFileName(const std::string& name, std::string& out)
+    {
+        if (name.empty() || name.size() > 100 || name[0] == '.')
+        {
+            return false;
+        }
+        for (char c : name)
+        {
+            bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+            if (!plain)
+            {
+                return false;
+            }
+        }
+        out = name.find('.') == std::string::npos ? name + ".bin" : name;
+        return true;
+    }
+
+    std::string makeDefaultDumpName()
+    {
+        std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_s(&local, &now);
+        char buffer[40];
+        std::strftime(buffer, sizeof(buffer), "ram_%Y%m%d_%H%M%S.bin", &local);
+        return buffer;
+    }
+
     const char* getVersionName(GameVersion version)
     {
         switch (version)
@@ -408,6 +444,99 @@ void App::registerMCPTools()
                 return toolText(formatHexDump(offset, data));
             });
             return result.has_value() ? *result : toolError(NotConnectedMessage);
+        });
+
+    mcpServer.registerTool("dump_memory",
+        "Saves a range of the PS1's main RAM to a raw binary file for offline analysis, such as disassembly or "
+        "pattern searches over large areas. Defaults to all 2MB, in which case file offsets equal RAM offsets. "
+        "The range is read in one step between LiveMod's updates. Returns the file's absolute path and the module, "
+        "field and frame it was taken at.",
+        makeSchema(R"({
+            "type": "object",
+            "properties": {
+                "address": { "type": ["string", "integer"], "description": "RAM offset to start at, as a hex string like \"0x9C6D8\" or an integer. Defaults to 0." },
+                "length": { "type": "integer", "minimum": 1, "maximum": 2097152, "description": "Number of bytes to save. Defaults to the rest of RAM." },
+                "name": { "type": "string", "description": "File name, letters, digits, '-', '_' and '.' only. Saved in LiveMod's captures/ram folder. \".bin\" is added if there's no extension. Defaults to a timestamped name. An existing file is replaced." }
+            },
+            "additionalProperties": false
+        })"),
+        [this](const json& arguments) -> ToolResult
+        {
+            uint64_t address = 0;
+            if (arguments.contains("address") && !getUInt(arguments, "address", address))
+            {
+                return toolError("address must be an integer or a hex string like \"0x9C6D8\".");
+            }
+            if (address >= KSEG0Base && address < KSEG0Base + RAMSize)
+            {
+                address -= KSEG0Base;
+            }
+
+            uint64_t length = address < RAMSize ? RAMSize - address : 0;
+            if (arguments.contains("length") && (!getUInt(arguments, "length", length) || length == 0))
+            {
+                return toolError("length must be between 1 and 2097152.");
+            }
+
+            uint32_t offset = 0;
+            std::string error;
+            if (!resolveRange(address, length, offset, error))
+            {
+                return toolError(error);
+            }
+
+            std::string fileName = makeDefaultDumpName();
+            json::const_iterator nameArgument = arguments.find("name");
+            if (nameArgument != arguments.end() && (!nameArgument->is_string() || !makeDumpFileName(nameArgument->get_ref<const std::string&>(), fileName)))
+            {
+                return toolError("name must be a plain file name of letters, digits, '-', '_' and '.', not starting with '.'.");
+            }
+
+            // Read on the game thread, write the file here so the game thread isn't held up by the disk.
+            std::shared_ptr<std::vector<uint8_t>> data = std::make_shared<std::vector<uint8_t>>((size_t)length);
+            std::shared_ptr<json> info = std::make_shared<json>(json::object());
+            std::optional<ToolResult> result = runOnGameThread(*this, [offset, data, info](GameManager& game) -> ToolResult
+            {
+                if (!game.read(offset, data->size(), data->data()))
+                {
+                    return toolError("Failed to read emulator memory.");
+                }
+
+                (*info)["emulatorPaused"] = game.isPaused();
+                (*info)["frameNumber"] = game.read<uint32_t>(GameOffsets::FrameNumber);
+                if (game.getState() == GameManager::GameState::InGame)
+                {
+                    (*info)["module"] = getModuleName(game.getGameModule());
+                    (*info)["fieldID"] = game.getFieldID();
+                }
+                return toolText("");
+            });
+            if (!result.has_value())
+            {
+                return toolError(NotConnectedMessage);
+            }
+            if (result->isError)
+            {
+                return *result;
+            }
+
+            std::error_code fileError;
+            std::filesystem::path folder = std::filesystem::absolute(DumpFolder, fileError);
+            std::filesystem::create_directories(folder, fileError);
+            std::filesystem::path path = folder / fileName;
+            std::ofstream file(path, std::ios::binary | std::ios::trunc);
+            file.write((const char*)data->data(), (std::streamsize)data->size());
+            file.close();
+            if (!file)
+            {
+                return toolError("Failed to write " + path.string() + ".");
+            }
+
+            json response = *info;
+            response["path"] = path.string();
+            response["address"] = formatAddress(offset);
+            response["length"] = length;
+            return toolJSON(response);
         });
 
     mcpServer.registerTool("write_memory",
