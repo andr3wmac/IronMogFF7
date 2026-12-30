@@ -25,6 +25,11 @@ static constexpr std::array<uint8_t, 3> LeaderGlobalIDs = {1, 4, 6};
 // Byte sizes of the three leader files, identical on US and CSR, which identify the resident table.
 static constexpr std::array<uint32_t, 3> LeaderFileBytes = {0x3093, 0x33AB, 0x314F};
 
+// Where each native leader file's texture section starts (WM0-2.BSZ, the same on US and CSR). The
+// load callback uploads that section before model initialization writes any draw buffer, so moved
+// buffers may cover it but nothing before it.
+static constexpr std::array<uint32_t, 3> LeaderTextureOffsets = {0x4760, 0x4CA8, 0x50E0};
+
 // Frame counts of each leader's clips. Clip 0 stands and clip 1 runs; a replacement plays its standing
 // pose for the others, over the same number of frames.
 static const std::array<std::vector<uint16_t>, 3> LeaderClipFrames = {{
@@ -136,7 +141,12 @@ void WorldModelManager::onStart()
     phase = Phase::Idle;
     entryRedirected = false;
     buffersMoved = false;
+    nativeEntriesKnown = false;
+    mapReload = false;
+    awaitReset = false;
     lastModule = game->read<uint8_t>(GameOffsets::CurrentModule);
+    lastLzsStart = game->read<uint32_t>(KernelReadOffsets::LzsOutputStart) & RamMask;
+    mapLoads = lastModule == GameModule::World ? 1 : 0; // Connecting on the world map: its map has loaded.
 }
 
 void WorldModelManager::onExit()
@@ -155,10 +165,30 @@ void WorldModelManager::onLoadUpdate()
             finish("The world map was left before the leader was verified.", true);
         }
         // Entering the world module loads its overlay, which loads the leader.
+        nativeEntriesKnown = false;
+        mapReload = false;
+        awaitReset = false;
+        mapLoads = 0;
         if (module == GameModule::World && hasLeaders())
         {
             phase = Phase::AwaitOverlay;
             status = "Waiting for the world map loader.";
+        }
+    }
+
+    // World init decompresses the map's file over the leader's memory before it loads the leader. The
+    // file is large, so this is seen long before that load; the destination stays until the next one.
+    // Nothing else in the overlay decompresses to either address.
+    auto isMapFile = [](uint32_t address) { return address == WorldModelOffsets::MapFile || address == WorldModelOffsets::MapFileCopy; };
+    uint32_t lzsStart = game->read<uint32_t>(KernelReadOffsets::LzsOutputStart) & RamMask;
+    bool mapLoad = module == GameModule::World && isMapFile(lzsStart) && !isMapFile(lastLzsStart);
+    lastLzsStart = lzsStart;
+    if (mapLoad)
+    {
+        ++mapLoads;
+        if (hasLeaders())
+        {
+            onMapLoad();
         }
     }
 
@@ -167,7 +197,12 @@ void WorldModelManager::onLoadUpdate()
         return;
     }
 
-    game->requestFastUpdates();
+    // Waiting for the game to use a replaced leader needs no fast polling: a map load that would
+    // overwrite it is seen long before its leader load.
+    if (phase != Phase::AwaitInit)
+    {
+        game->requestFastUpdates();
+    }
     if (!worldLoaderPresent(game))
     {
         return;
@@ -339,29 +374,47 @@ void WorldModelManager::prepareLeader()
         return;
     }
 
+    // On a map change the table may still hold the last attempt's redirects; it is the same table.
     std::array<uint64_t, 3> entries;
     game->read(WorldModelOffsets::LeaderArchive, sizeof(entries), (uint8_t*)entries.data());
+    if (mapReload && nativeEntriesKnown)
+    {
+        entries = nativeEntries;
+    }
     for (uint8_t i = 0; i < 3; ++i)
     {
         // The overlay is decompressed front to back, so its code is resident before this table is.
         if (uint32_t(entries[i] >> 32) != LeaderFileBytes[i] || uint32_t(entries[i]) == 0)
         {
+            if (mapReload)
+            {
+                finish("The world map disc table was already changed; the original leader was kept.", true);
+                return;
+            }
             status = "Waiting for the world map disc table.";
             return;
         }
     }
+    nativeEntries = entries;
+    nativeEntriesKnown = true;
     nativeEntry = entries[leaderIndex];
 
-    // Another leader's own file works where it has at least as many clips.
+    // The load callback's draw buffer address is fixed once it has run, which on a map change it has.
+    // A fresh overlay still has the original, which a larger body moves.
+    uint32_t compiledMatrices = residentMatrices();
+    bool buffersFixed = mapReload || game->read<uint32_t>(WorldModelOffsets::MatricesInstruction) != WorldModelOffsets::MatricesOriginal;
+
+    // Another leader's own file works where it has at least as many clips and fits before the buffers.
     auto native = std::find(LeaderGlobalIDs.begin(), LeaderGlobalIDs.end(), globalID);
     if (native != LeaderGlobalIDs.end())
     {
         uint8_t source = uint8_t(native - LeaderGlobalIDs.begin());
-        if (LeaderClipFrames[source].size() >= LeaderClipFrames[leaderIndex].size())
+        if (LeaderClipFrames[source].size() >= LeaderClipFrames[leaderIndex].size() && FileAddress + LeaderTextureOffsets[source] <= compiledMatrices)
         {
             file.clear();
-            wantedEntry = entries[source];
-            game->write<uint64_t>(leaderEntry(leaderIndex), wantedEntry);
+            firstEntry = entries[source];
+            wantedEntry = firstEntry;
+            game->write<uint64_t>(leaderEntry(leaderIndex), firstEntry);
             entryRedirected = true;
             phase = Phase::AwaitNative;
             status = "Leader redirected to another leader's file; waiting for the load.";
@@ -382,10 +435,45 @@ void WorldModelManager::prepareLeader()
         return;
     }
 
+    // A larger body's draw buffers start earlier. The buffer address is an immediate in the load
+    // callback, and the emulator keeps running code it has already compiled, so a patch made after the
+    // callback first runs is ignored: the reload then put Red XIII's buffers at the native address,
+    // past the end of their region, and the game hung on leaving the Highwind. So patch now, before
+    // the first load, which then uses the moved buffers too, as does every later leader load this
+    // visit. The first load reads a file that fits them, and is replaced straight after. Once fixed,
+    // the buffers may start earlier than the body needs, as long as the file still ends before them.
+    if (buffersFixed)
+    {
+        if (compiledMatrices > matrices || FileAddress + file.size() > compiledMatrices)
+        {
+            finish("The replacement's draw buffers don't fit where this visit's leader loads put them; the original leader was kept.", true);
+            return;
+        }
+        matrices = compiledMatrices;
+    }
+    uint8_t firstSource = fittingFile(leaderIndex, matrices);
+    if (firstSource == NoFile)
+    {
+        finish("The replacement's draw buffers would overlap every original leader file; the original leader was kept.", true);
+        return;
+    }
+    if (!buffersFixed && matrices != (0x80000000 | WorldModelOffsets::Matrices))
+    {
+        game->write<uint32_t>(WorldModelOffsets::MatricesInstruction, (WorldModelOffsets::MatricesOriginal & 0xFFFF0000) | (matrices & 0xFFFF));
+        buffersMoved = true;
+    }
+
+    firstEntry = entries[firstSource];
+    if (firstSource != leaderIndex)
+    {
+        game->write<uint64_t>(leaderEntry(leaderIndex), firstEntry);
+        entryRedirected = true;
+    }
     wantedEntry = (uint64_t(WorldModelOffsets::EmptySectorBytes) << 32) | WorldModelOffsets::EmptySector;
     phase = Phase::AwaitNative;
     status = "Waiting for the original leader to load.";
-    LOG("World models: %s leads as %s: built a %u byte leader file, draw buffers at 0x%X.", LeaderNames[leaderIndex], GlobalModelNames[globalID - 1], uint32_t(file.size()), matrices);
+    LOG("World models: %s leads as %s: built a %u byte leader file, draw buffers at 0x%X%s%s.", LeaderNames[leaderIndex], GlobalModelNames[globalID - 1],
+        uint32_t(file.size()), matrices, firstSource != leaderIndex ? ", first loading " : "", firstSource != leaderIndex ? LeaderNames[firstSource] : "");
 }
 
 // Waits for the game's own leader load. Then the leader is marked unavailable, which makes the game
@@ -395,14 +483,24 @@ void WorldModelManager::awaitNative()
     bool pending = game->read<uint32_t>(WorldModelOffsets::LoadPending) == 1;
     bool ready = game->read<uint32_t>(WorldModelOffsets::LeaderReady) == 1;
     uint32_t loadedMatrices = game->read<uint32_t>(WorldModelOffsets::LeaderFile + ModelHeader + 0x20);
-    bool loaded = ready && !pending && game->read<int8_t>(WorldModelOffsets::LeaderFlags + leaderIndex) == 0 &&
+    // While a map loads, the leader still marked loaded is the last map's, until world init resets it
+    // or starts the new load.
+    if (awaitReset && (!ready || (game->read<uint32_t>(KernelReadOffsets::LzsOutputStart) & RamMask) == WorldModelOffsets::LeaderFile))
+    {
+        awaitReset = false;
+    }
+    bool loaded = !awaitReset && ready && !pending && game->read<int8_t>(WorldModelOffsets::LeaderFlags + leaderIndex) == 0 &&
                   game->read<uint32_t>(WorldModelOffsets::LeaderFile + 0x10) == FileAddress + ModelHeader && Utilities::isRAMPointer(loadedMatrices, 4);
     if (!loaded)
     {
         // The overlay may still have been arriving when it was edited, which puts the originals back.
         if (entryRedirected && game->read<uint64_t>(leaderEntry(leaderIndex)) == nativeEntry)
         {
-            game->write<uint64_t>(leaderEntry(leaderIndex), wantedEntry);
+            game->write<uint64_t>(leaderEntry(leaderIndex), firstEntry);
+        }
+        if (buffersMoved && game->read<uint32_t>(WorldModelOffsets::MatricesInstruction) == WorldModelOffsets::MatricesOriginal)
+        {
+            game->write<uint32_t>(WorldModelOffsets::MatricesInstruction, (WorldModelOffsets::MatricesOriginal & 0xFFFF0000) | (matrices & 0xFFFF));
         }
         return;
     }
@@ -410,6 +508,13 @@ void WorldModelManager::awaitNative()
     if (file.empty())
     {
         verifyLeader();
+        return;
+    }
+
+    // The reload runs the same compiled callback, so it will use whatever this load did.
+    if (loadedMatrices != matrices)
+    {
+        finish("The original leader loaded before its draw buffers could be moved; it was kept.", true);
         return;
     }
 
@@ -435,16 +540,6 @@ void WorldModelManager::replaceLeader()
     }
 
     game->write(WorldModelOffsets::LeaderFile, file.data(), file.size());
-
-    // A larger body's draw buffers start earlier. Only the load callback (0x800B6A4C) reads this
-    // address, passing it to model initialization on every leader load, so moving it now affects the
-    // reload alone. The game's own leader keeps its buffers, which matters for Tifa and Cid, whose
-    // files reach past where a large body's buffers start (Red XIII as Tifa was refused before).
-    if (matrices != (0x80000000 | WorldModelOffsets::Matrices))
-    {
-        game->write<uint32_t>(WorldModelOffsets::MatricesInstruction, (WorldModelOffsets::MatricesOriginal & 0xFFFF0000) | (matrices & 0xFFFF));
-        buffersMoved = true;
-    }
     game->write<uint64_t>(leaderEntry(leaderIndex), wantedEntry);
     entryRedirected = true;
     game->write<int8_t>(WorldModelOffsets::LeaderFlags + leaderIndex, -1);
@@ -454,6 +549,9 @@ void WorldModelManager::replaceLeader()
 }
 
 // Initialization stores the matrices pointer in the model header, then the load sets the ready flag.
+// That waits for the game's next use of the leader, which may be a while where it isn't shown (in the
+// submarine), so there is no time limit; a map change (onMapLoad) or anything else writing over the
+// file first puts back a file the load can read.
 void WorldModelManager::awaitInit()
 {
     bool pending = game->read<uint32_t>(WorldModelOffsets::LoadPending) == 1;
@@ -464,13 +562,56 @@ void WorldModelManager::awaitInit()
         return;
     }
 
-    if (std::chrono::steady_clock::now() - phaseStart > std::chrono::seconds(10))
+    if (!pending && !fileIntact())
     {
-        // Put the original back: with its entry restored the pending request loads it.
-        game->write<uint64_t>(leaderEntry(leaderIndex), nativeEntry);
-        entryRedirected = false;
-        finish("The game did not load the replaced leader; the original leader was requested again.", true);
+        game->write<uint64_t>(leaderEntry(leaderIndex), firstEntry);
+        phase = Phase::AwaitNative;
+        status = "The leader's memory was reused before the replacement loaded; waiting for the original leader again.";
+        LOG("World models: %s", status);
     }
+}
+
+// The header of the written file, which initialization doesn't change.
+bool WorldModelManager::fileIntact() const
+{
+    std::array<uint8_t, ModelHeader> resident;
+    game->read(WorldModelOffsets::LeaderFile, ModelHeader, resident.data());
+    return file.size() >= ModelHeader && std::memcmp(resident.data(), file.data(), ModelHeader) == 0;
+}
+
+// World init in the resident overlay is about to load a new map, then the leader, over the leader's
+// memory. A replacement already written would be overwritten before the game reads the empty sector
+// for it, and the game then initialized whatever the map left there and hung (surfacing in the
+// submarine). So put back a real file for that load and redo the swap after it, as on world map entry.
+void WorldModelManager::onMapLoad()
+{
+    awaitReset = true;
+    if (mapLoads < 2)
+    {
+        return; // The visit's first map, which the attempt on entering the module covers.
+    }
+
+    if (phase == Phase::Idle)
+    {
+        mapReload = true;
+        phase = Phase::AwaitOverlay;
+        status = "Waiting for the new world map's leader load.";
+    }
+    else if (phase == Phase::Quiesce || phase == Phase::AwaitInit)
+    {
+        if (phase == Phase::AwaitInit)
+        {
+            game->write<uint64_t>(leaderEntry(leaderIndex), firstEntry);
+        }
+        phase = Phase::AwaitNative;
+        status = "The world map changed during the swap; waiting for the new map's leader load.";
+        LOG("World models: %s", status);
+    }
+}
+
+uint32_t WorldModelManager::residentMatrices() const
+{
+    return 0x80000000 | (WorldModelOffsets::Matrices & 0xFFFF0000) | (game->read<uint32_t>(WorldModelOffsets::MatricesInstruction) & 0xFFFF);
 }
 
 void WorldModelManager::verifyLeader()
@@ -502,16 +643,38 @@ void WorldModelManager::verifyLeader()
     }
 }
 
+// The first file, among the leader's own and then Cloud's and Tifa's, that a leader load can read
+// with its draw buffers at the given address: it must have at least as many clips, and end before the
+// buffers, up to its texture section, which the load callback uploads before initialization writes
+// any buffer. With the native buffers that is always the leader's own file.
+uint8_t WorldModelManager::fittingFile(uint8_t index, uint32_t buffers) const
+{
+    uint8_t order[3] = {index, 0, 1};
+    for (uint8_t source : order)
+    {
+        if (FileAddress + LeaderTextureOffsets[source] <= buffers && LeaderClipFrames[source].size() >= LeaderClipFrames[index].size())
+        {
+            return source;
+        }
+    }
+    return NoFile;
+}
+
+// Puts the leaders' disc entries back. A moved buffer address can't be put back: the load callback
+// keeps it compiled until the overlay is next loaded, so every later leader load this visit (after a
+// PHS party change, say) uses it too. So the patch stays, and each leader's entry is left on a file
+// that fits it. Even Red XIII's buffers, the largest, leave Cloud's and Tifa's files room.
 void WorldModelManager::release()
 {
     bool resident = game->read<uint8_t>(GameOffsets::CurrentModule) == GameModule::World && worldLoaderPresent(game);
-    if (entryRedirected && resident)
+    if (resident && nativeEntriesKnown && (entryRedirected || buffersMoved))
     {
-        game->write<uint64_t>(leaderEntry(leaderIndex), nativeEntry);
-    }
-    if (buffersMoved && resident)
-    {
-        game->write<uint32_t>(WorldModelOffsets::MatricesInstruction, WorldModelOffsets::MatricesOriginal);
+        uint32_t buffers = residentMatrices();
+        for (uint8_t i = 0; i < 3; ++i)
+        {
+            uint8_t source = fittingFile(i, buffers);
+            game->write<uint64_t>(leaderEntry(i), nativeEntries[source == NoFile ? i : source]);
+        }
     }
     entryRedirected = false;
     buffersMoved = false;
@@ -521,6 +684,8 @@ void WorldModelManager::finish(const char* newStatus, bool failed)
 {
     release();
     phase = Phase::Idle;
+    mapReload = false;
+    awaitReset = false;
     status = newStatus;
     if (failed)
     {

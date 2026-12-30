@@ -149,6 +149,8 @@ struct WorldModelOffsets
     CONST_PTR LeaderFile    = 0x14A600; // Where a leader file is read to.
     CONST_PTR Matrices      = 0x14FC00; // Native bone matrices and draw packets.
     CONST_PTR DrawEnd       = 0x156000; // Next live buffer.
+    CONST_PTR MapFile       = 0x13A7CC; // World init decompresses the map's file here, over the leader's memory.
+    CONST_PTR MapFileCopy   = 0x190000; // Or, when 0x800E567C is set, another file here that it copies there.
 
     CONST_PTR MatricesInstruction = 0xB6A7C;    // ori a1, a1, 0xFC00
     CONST_U32 MatricesOriginal    = 0x34A5FC00;
